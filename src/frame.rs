@@ -3,10 +3,12 @@ use std::path::Path;
 use std::{io, ptr};
 
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use windows::Foundation::TimeSpan;
-use windows::Graphics::Capture::Direct3D11CaptureFrame;
-use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
-use windows::Win32::Graphics::Direct3D11::{
+use windows_core::Interface;
+use windows_time::TimeSpan;
+
+use crate::bindings::Windows::Graphics::Capture::{Direct3D11CaptureFrame, IDirect3D11CaptureFrame2};
+use crate::bindings::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
+use crate::bindings::Windows::Win32::{
     D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 
@@ -41,9 +43,9 @@ pub enum Error {
     IoError(#[from] io::Error),
     /// A Windows API call failed.
     ///
-    /// Wraps [`windows::core::Error`].
+    /// Wraps [`windows_core::Error`].
     #[error("Windows API error: {0}")]
-    WindowsError(#[from] windows::core::Error),
+    WindowsError(#[from] windows_core::Error),
 }
 
 /// Represents a rectangular dirty region within a frame.
@@ -104,12 +106,13 @@ impl<'a> Frame<'a> {
     }
     /// Gets the dirty regions of the frame.
     #[inline]
-    pub fn dirty_regions(&self) -> Result<Vec<DirtyRegion>, windows::core::Error> {
+    pub fn dirty_regions(&self) -> Result<Vec<DirtyRegion>, windows_core::Error> {
         Ok(self
             .capture_frame
+            .cast::<IDirect3D11CaptureFrame2>()?
             .DirtyRegions()?
             .into_iter()
-            .map(|r| DirtyRegion { x: r.X, y: r.Y, width: r.Width, height: r.Height })
+            .map(|r| DirtyRegion { x: r.x, y: r.y, width: r.width, height: r.height })
             .collect())
     }
 
@@ -122,7 +125,7 @@ impl<'a> Frame<'a> {
 
     /// Gets the timestamp of the frame.
     #[inline]
-    pub fn timestamp(&self) -> Result<TimeSpan, windows::core::Error> {
+    pub fn timestamp(&self) -> Result<TimeSpan, windows_core::Error> {
         self.capture_frame.SystemRelativeTime()
     }
 

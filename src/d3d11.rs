@@ -1,20 +1,16 @@
-use std::slice;
+use std::{ptr, slice};
 
-use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_9_1, D3D_FEATURE_LEVEL_9_2, D3D_FEATURE_LEVEL_9_3,
-    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+use windows_core::{IInspectable, Interface};
+
+use crate::bindings::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use crate::bindings::Windows::Win32::{
+    CreateDirect3D11DeviceFromDXGIDevice, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_9_1,
+    D3D_FEATURE_LEVEL_9_2, D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, DXGI_FORMAT, DXGI_SAMPLE_DESC, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D, IDXGIDevice,
 };
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ_WRITE,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
-use windows::core::Interface;
 
 #[derive(thiserror::Error, Eq, PartialEq, Clone, Debug)]
 /// Errors that can occur when creating or working with Direct3D devices and textures.
@@ -27,9 +23,9 @@ pub enum Error {
     UnexpectedNullResult(&'static str),
     /// A Windows Runtime/Win32 API call failed.
     ///
-    /// Wraps [`windows::core::Error`].
+    /// Wraps [`windows_core::Error`].
     #[error("Windows API Error: {0}")]
-    WindowsError(#[from] windows::core::Error),
+    WindowsError(#[from] windows_core::Error),
 }
 
 /// A wrapper to send a DirectX device across threads.
@@ -77,7 +73,7 @@ pub(crate) struct MappedStagingTexture<'a> {
 
 impl<'a> MappedStagingTexture<'a> {
     /// Maps an owned staging texture.
-    pub fn map_owned(context: &'a ID3D11DeviceContext, texture: StagingTexture) -> Result<Self, windows::core::Error> {
+    pub fn map_owned(context: &'a ID3D11DeviceContext, texture: StagingTexture) -> Result<Self, windows_core::Error> {
         Self::map(context, StagingTextureHandle::Owned(texture))
     }
 
@@ -85,7 +81,7 @@ impl<'a> MappedStagingTexture<'a> {
     pub fn map_borrowed(
         context: &'a ID3D11DeviceContext,
         texture: &'a mut StagingTexture,
-    ) -> Result<Self, windows::core::Error> {
+    ) -> Result<Self, windows_core::Error> {
         unmap_staging_texture(context, texture);
         Self::map(context, StagingTextureHandle::Borrowed(texture))
     }
@@ -93,10 +89,10 @@ impl<'a> MappedStagingTexture<'a> {
     fn map(
         context: &'a ID3D11DeviceContext,
         mut texture: StagingTextureHandle<'a>,
-    ) -> Result<Self, windows::core::Error> {
+    ) -> Result<Self, windows_core::Error> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            context.Map(texture.texture(), 0, D3D11_MAP_READ_WRITE, 0, Some(&mut mapped))?;
+            context.Map(texture.texture(), 0, D3D11_MAP_READ_WRITE, 0, Some(&mut mapped)).ok()?;
         }
         texture.set_mapped(true);
 
@@ -149,8 +145,7 @@ pub(crate) fn unmap_staging_texture(context: &ID3D11DeviceContext, texture: &mut
     }
 }
 
-/// Creates an [`windows::Win32::Graphics::Direct3D11::ID3D11Device`] and an
-/// [`windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext`].
+/// Creates an [`ID3D11Device`] and an [`ID3D11DeviceContext`].
 ///
 /// # Errors
 ///
@@ -173,35 +168,52 @@ pub fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), Error>
         D3D_FEATURE_LEVEL_9_1,
     ];
 
-    let mut d3d_device = None;
+    let mut raw_device = ptr::null_mut();
     let mut feature_level = D3D_FEATURE_LEVEL::default();
-    let mut d3d_device_context = None;
+    let mut raw_context = ptr::null_mut();
     unsafe {
         D3D11CreateDevice(
-            None,
+            ptr::null_mut(),
             D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&feature_flags),
-            D3D11_SDK_VERSION,
-            Some(&mut d3d_device),
-            Some(&mut feature_level),
-            Some(&mut d3d_device_context),
-        )?;
+            ptr::null_mut(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT as u32,
+            feature_flags.as_ptr(),
+            feature_flags.len() as u32,
+            D3D11_SDK_VERSION as u32,
+            &mut raw_device,
+            &mut feature_level,
+            &mut raw_context,
+        )
+        .ok()?;
     };
 
-    if feature_level.0 < D3D_FEATURE_LEVEL_11_0.0 {
+    if feature_level < D3D_FEATURE_LEVEL_11_0 {
+        if !raw_device.is_null() {
+            let _ = unsafe { ID3D11Device::from_raw(raw_device) };
+        }
+        if !raw_context.is_null() {
+            let _ = unsafe { ID3D11DeviceContext::from_raw(raw_context) };
+        }
         return Err(Error::FeatureLevelNotSatisfied);
     }
 
-    let d3d_device = d3d_device.ok_or(Error::UnexpectedNullResult("an `ID3D11Device`"))?;
-    let d3d_device_context = d3d_device_context.ok_or(Error::UnexpectedNullResult("an `ID3D11DeviceContext`"))?;
+    if raw_device.is_null() {
+        if !raw_context.is_null() {
+            let _ = unsafe { ID3D11DeviceContext::from_raw(raw_context) };
+        }
+        return Err(Error::UnexpectedNullResult("an `ID3D11Device`"));
+    }
+    let d3d_device = unsafe { ID3D11Device::from_raw(raw_device) };
+
+    if raw_context.is_null() {
+        return Err(Error::UnexpectedNullResult("an `ID3D11DeviceContext`"));
+    }
+    let d3d_device_context = unsafe { ID3D11DeviceContext::from_raw(raw_context) };
 
     Ok((d3d_device, d3d_device_context))
 }
 
-/// Creates an [`windows::Graphics::DirectX::Direct3D11::IDirect3DDevice`] from an
-/// [`windows::Win32::Graphics::Direct3D11::ID3D11Device`].
+/// Creates an [`IDirect3DDevice`] from an [`ID3D11Device`].
 ///
 /// # Errors
 ///
@@ -209,7 +221,12 @@ pub fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), Error>
 #[inline]
 pub fn create_direct3d_device(d3d_device: &ID3D11Device) -> Result<IDirect3DDevice, Error> {
     let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-    let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
+    let mut raw = ptr::null_mut();
+    unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi_device.as_raw(), &mut raw).ok()? };
+    if raw.is_null() {
+        return Err(Error::UnexpectedNullResult("an `IDirect3DDevice`"));
+    }
+    let inspectable = unsafe { IInspectable::from_raw(raw) };
     let device: IDirect3DDevice = inspectable.cast()?;
 
     Ok(device)
@@ -221,6 +238,9 @@ pub struct StagingTexture {
     desc: D3D11_TEXTURE2D_DESC,
     is_mapped: bool,
 }
+
+#[allow(clippy::non_send_fields_in_send_ty)]
+unsafe impl Send for StagingTexture {}
 
 impl StagingTexture {
     /// Create a staging texture suitable for CPU read/write with the given geometry/format.
@@ -234,20 +254,20 @@ impl StagingTexture {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
-            CPUAccessFlags: (D3D11_CPU_ACCESS_READ.0 | D3D11_CPU_ACCESS_WRITE.0) as u32,
+            CPUAccessFlags: (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE) as u32,
             MiscFlags: 0,
         };
 
         let mut tex = None;
         unsafe {
-            device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
         }
         let inner = tex.ok_or(Error::UnexpectedNullResult("an `ID3D11Texture2D`"))?;
 
         Ok(Self { inner, desc, is_mapped: false })
     }
 
-    /// Gets the underlying [`windows::Win32::Graphics::Direct3D11::ID3D11Texture2D`].
+    /// Gets the underlying [`ID3D11Texture2D`].
     #[inline]
     #[must_use]
     pub const fn texture(&self) -> &ID3D11Texture2D {
@@ -281,7 +301,7 @@ impl StagingTexture {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
         let is_staging = desc.Usage == D3D11_USAGE_STAGING;
-        let cpu_rw_mask = (D3D11_CPU_ACCESS_READ.0 | D3D11_CPU_ACCESS_WRITE.0) as u32;
+        let cpu_rw_mask = (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE) as u32;
         let has_cpu_rw = (desc.CPUAccessFlags & cpu_rw_mask) == cpu_rw_mask;
 
         if !is_staging || !has_cpu_rw {

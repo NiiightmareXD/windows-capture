@@ -16,20 +16,16 @@
 //! [`crate::settings::TryIntoCaptureItemWithDetails`] for [`Window`].
 use std::ptr;
 
-use windows::Graphics::Capture::GraphicsCaptureItem;
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, TRUE};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
-use windows::Win32::System::ProcessStatus::GetModuleBaseNameW;
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
-use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_CHILD,
-    WS_EX_TOOLWINDOW,
+use windows_core::{BOOL, HSTRING, PCWSTR, PWSTR};
+
+use crate::bindings::Windows::Graphics::Capture::GraphicsCaptureItem;
+use crate::bindings::Windows::Win32::{
+    CloseHandle, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, EnumWindows, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
+    GetClientRect, GetDpiForWindow, GetForegroundWindow, GetModuleBaseNameW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HANDLE, HWND, IGraphicsCaptureItemInterop,
+    IsWindowVisible, LPARAM, MONITOR_DEFAULTTONULL, MonitorFromWindow, OpenProcess, PROCESS_QUERY_INFORMATION,
+    PROCESS_VM_READ, RECT, TRUE, WS_CHILD, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, HSTRING, Owned};
 
 use crate::monitor::Monitor;
 use crate::settings::GraphicsCaptureItemType;
@@ -52,9 +48,21 @@ pub enum Error {
     FailedToConvertWindowsString,
     /// A Windows API call returned an error.
     ///
-    /// Wraps [`windows::core::Error`].
+    /// Wraps [`windows_core::Error`].
     #[error("A Windows API call failed: {0}")]
-    WindowsError(#[from] windows::core::Error),
+    WindowsError(#[from] windows_core::Error),
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 /// Represents a window that can be captured.
@@ -87,7 +95,7 @@ impl Window {
     pub fn foreground() -> Result<Self, Error> {
         let window = unsafe { GetForegroundWindow() };
 
-        if window.is_invalid() {
+        if window.is_null() {
             return Err(Error::NoActiveWindow);
         }
 
@@ -103,9 +111,13 @@ impl Window {
     #[inline]
     pub fn from_name(title: &str) -> Result<Self, Error> {
         let hstring_title = HSTRING::from(title);
-        let window = unsafe { FindWindowW(None, &hstring_title)? };
+        let window = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(hstring_title.as_ptr())) };
 
-        if window.is_invalid() {
+        if window.is_null() {
+            let err = windows_core::Error::from_thread();
+            if err.code().is_err() {
+                return Err(Error::WindowsError(err));
+            }
             return Err(Error::NotFound(String::from(title)));
         }
 
@@ -148,7 +160,7 @@ impl Window {
         }
 
         let mut buf = vec![0u16; usize::try_from(len).unwrap() + 1];
-        let copied = unsafe { GetWindowTextW(self.window, &mut buf) };
+        let copied = unsafe { GetWindowTextW(self.window, PWSTR(buf.as_mut_ptr()), buf.len() as i32) };
         if copied == 0 {
             return Ok(String::new());
         }
@@ -166,10 +178,10 @@ impl Window {
     #[inline]
     pub fn process_id(&self) -> Result<u32, Error> {
         let mut id = 0;
-        unsafe { GetWindowThreadProcessId(self.window, Some(&mut id)) };
+        unsafe { GetWindowThreadProcessId(self.window, &mut id) };
 
         if id == 0 {
-            return Err(Error::WindowsError(unsafe { GetLastError().into() }));
+            return Err(Error::WindowsError(windows_core::Error::from_thread()));
         }
 
         Ok(id)
@@ -187,14 +199,19 @@ impl Window {
     pub fn process_name(&self) -> Result<String, Error> {
         let id = self.process_id()?;
 
-        let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, id) }?;
-        let process = unsafe { Owned::new(process) };
+        let process =
+            unsafe { OpenProcess((PROCESS_QUERY_INFORMATION | PROCESS_VM_READ) as u32, BOOL::from(false), id) };
+        if process.is_null() {
+            return Err(Error::WindowsError(windows_core::Error::from_thread()));
+        }
+        let process = OwnedHandle(process);
 
         let mut name = vec![0u16; 260];
-        let size = unsafe { GetModuleBaseNameW(*process, None, &mut name) };
+        let size =
+            unsafe { GetModuleBaseNameW(process.0, ptr::null_mut(), PWSTR(name.as_mut_ptr()), name.len() as u32) };
 
         if size == 0 {
-            return Err(Error::WindowsError(unsafe { GetLastError().into() }));
+            return Err(Error::WindowsError(windows_core::Error::from_thread()));
         }
 
         let name =
@@ -212,9 +229,9 @@ impl Window {
     pub fn monitor(&self) -> Option<Monitor> {
         let window = self.window;
 
-        let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+        let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL as u32) };
 
-        if monitor.is_invalid() { None } else { Some(Monitor::from_raw_hmonitor(monitor.0)) }
+        if monitor.is_null() { None } else { Some(Monitor::from_raw_hmonitor(monitor.cast())) }
     }
 
     /// Returns the bounding rectangle of the window in screen coordinates.
@@ -225,8 +242,11 @@ impl Window {
     #[inline]
     pub fn rect(&self) -> Result<RECT, Error> {
         let mut rect = RECT::default();
-        let result = unsafe { GetWindowRect(self.window, &mut rect) };
-        if result.is_ok() { Ok(rect) } else { Err(Error::WindowsError(unsafe { GetLastError().into() })) }
+        if unsafe { GetWindowRect(self.window, &mut rect) }.as_bool() {
+            Ok(rect)
+        } else {
+            Err(Error::WindowsError(windows_core::Error::from_thread()))
+        }
     }
 
     /// Calculates the height of the window's title bar in pixels.
@@ -242,13 +262,16 @@ impl Window {
         unsafe {
             DwmGetWindowAttribute(
                 self.window,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
                 &mut window_rect as *mut RECT as *mut std::ffi::c_void,
                 std::mem::size_of::<RECT>() as u32,
             )
-        }?;
+            .ok()?;
+        }
 
-        unsafe { GetClientRect(self.window, &mut client_rect) }?;
+        if !unsafe { GetClientRect(self.window, &mut client_rect) }.as_bool() {
+            return Err(Error::WindowsError(windows_core::Error::from_thread()));
+        }
 
         let window_height = window_rect.bottom - window_rect.top;
         let dpi = unsafe { GetDpiForWindow(self.window) };
@@ -272,8 +295,7 @@ impl Window {
         }
 
         let mut rect = RECT::default();
-        let result = unsafe { GetClientRect(self.window, &mut rect) };
-        if result.is_ok() {
+        if unsafe { GetClientRect(self.window, &mut rect) }.as_bool() {
             #[cfg(target_pointer_width = "64")]
             let styles = unsafe { GetWindowLongPtrW(self.window, GWL_STYLE) };
             #[cfg(target_pointer_width = "64")]
@@ -284,10 +306,10 @@ impl Window {
             #[cfg(target_pointer_width = "32")]
             let ex_styles = unsafe { GetWindowLongPtrW(self.window, GWL_EXSTYLE) as isize };
 
-            if (ex_styles & isize::try_from(WS_EX_TOOLWINDOW.0).unwrap()) != 0 {
+            if (ex_styles & isize::try_from(WS_EX_TOOLWINDOW).unwrap()) != 0 {
                 return false;
             }
-            if (styles & isize::try_from(WS_CHILD.0).unwrap()) != 0 {
+            if (styles & isize::try_from(WS_CHILD).unwrap()) != 0 {
                 return false;
             }
         } else {
@@ -307,7 +329,9 @@ impl Window {
         let mut windows: Vec<Self> = Vec::new();
 
         unsafe {
-            EnumWindows(Some(Self::enum_windows_callback), LPARAM(ptr::addr_of_mut!(windows) as isize))?;
+            if !EnumWindows(Some(Self::enum_windows_callback), ptr::addr_of_mut!(windows) as LPARAM).as_bool() {
+                return Err(windows_core::Error::from_thread().into());
+            }
         }
 
         Ok(windows)
@@ -337,38 +361,36 @@ impl Window {
     #[inline]
     #[must_use]
     pub const fn from_raw_hwnd(hwnd: *mut std::ffi::c_void) -> Self {
-        Self { window: HWND(hwnd) }
+        Self { window: hwnd.cast() }
     }
 
     /// Returns the raw `HWND` handle of the window.
     #[inline]
     #[must_use]
     pub const fn as_raw_hwnd(&self) -> *mut std::ffi::c_void {
-        self.window.0
+        self.window.cast()
     }
 
     // Callback used for enumerating all valid windows.
     #[inline]
     unsafe extern "system" fn enum_windows_callback(window: HWND, vec: LPARAM) -> BOOL {
-        let windows = unsafe { &mut *(vec.0 as *mut Vec<Self>) };
+        let windows = unsafe { &mut *(vec as *mut Vec<Self>) };
 
-        if Self::from_raw_hwnd(window.0).is_valid() {
+        if Self::from_raw_hwnd(window.cast()).is_valid() {
             windows.push(Self { window });
         }
 
-        TRUE
+        BOOL(TRUE)
     }
 }
 
 impl TryInto<GraphicsCaptureItemType> for Window {
-    type Error = windows::core::Error;
+    type Error = windows_core::Error;
 
     #[inline]
     fn try_into(self) -> Result<GraphicsCaptureItemType, Self::Error> {
-        let window = HWND(self.as_raw_hwnd());
-
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item = unsafe { interop.CreateForWindow(window)? };
+        let interop = windows_core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item = unsafe { interop.CreateForWindow(self.window)? };
 
         Ok(GraphicsCaptureItemType::Window((item, self)))
     }

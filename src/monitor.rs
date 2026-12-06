@@ -10,26 +10,22 @@
 //!
 //! To acquire a [`crate::GraphicsCaptureItem`] for a monitor, use the implementation of
 //! [`crate::settings::TryIntoCaptureItemWithDetails`] for [`Monitor`].
-use std::mem;
 use std::num::ParseIntError;
 use std::string::FromUtf16Error;
+use std::{mem, ptr};
 
-use windows::Graphics::Capture::GraphicsCaptureItem;
-use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+use windows_core::{BOOL, HSTRING, PCWSTR, WIN32_ERROR};
+
+use crate::bindings::Windows::Graphics::Capture::GraphicsCaptureItem;
+use crate::bindings::Windows::Win32::{
+    DEVMODEW, DISPLAY_DEVICEW, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME_FLAGS,
-    DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetDisplayConfigBufferSizes, GetMonitorInfoW, HDC, HMONITOR,
+    IGraphicsCaptureItemInterop, LPARAM, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, POINT,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, RECT, TRUE,
 };
-use windows::Win32::Foundation::{LPARAM, POINT, RECT, TRUE};
-use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, DISPLAY_DEVICE_STATE_FLAGS, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
-    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO,
-    MONITORINFOEXW, MonitorFromPoint,
-};
-use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::core::{BOOL, HSTRING, PCWSTR};
 
 use crate::settings::GraphicsCaptureItemType;
 
@@ -69,9 +65,9 @@ pub enum Error {
     FailedToConvertWindowsString(#[from] FromUtf16Error),
     /// A Windows Runtime/Win32 API call failed.
     ///
-    /// Wraps [`windows::core::Error`].
+    /// Wraps [`windows_core::Error`].
     #[error("A Windows API call failed: {0}")]
-    WindowsError(#[from] windows::core::Error),
+    WindowsError(#[from] windows_core::Error),
 }
 
 /// Represents a display monitor.
@@ -120,9 +116,9 @@ impl Monitor {
     #[inline]
     pub fn primary() -> Result<Self, Error> {
         let point = POINT { x: 0, y: 0 };
-        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL as u32) };
 
-        if monitor.is_invalid() {
+        if monitor.is_null() {
             return Err(Error::NotFound);
         }
 
@@ -177,23 +173,28 @@ impl Monitor {
         let device_name = self.device_name()?;
         let mut number_of_paths = 0;
         let mut number_of_modes = 0;
-        unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut number_of_paths, &mut number_of_modes).ok()?;
+        let status = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS as u32, &mut number_of_paths, &mut number_of_modes)
         };
+        if status != 0 {
+            return Err(windows_core::Error::from(WIN32_ERROR(status as u32)).into());
+        }
 
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); number_of_paths as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); number_of_modes as usize];
-        unsafe {
+        let status = unsafe {
             QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
+                QDC_ONLY_ACTIVE_PATHS as u32,
                 &mut number_of_paths,
                 paths.as_mut_ptr(),
                 &mut number_of_modes,
                 modes.as_mut_ptr(),
-                None,
+                ptr::null_mut(),
             )
+        };
+        if status != 0 {
+            return Err(windows_core::Error::from(WIN32_ERROR(status as u32)).into());
         }
-        .ok()?;
 
         for path in &paths {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
@@ -264,7 +265,7 @@ impl Monitor {
     #[inline]
     pub fn device_name(&self) -> Result<String, Error> {
         let mut monitor_info = MONITORINFOEXW {
-            monitorInfo: MONITORINFO {
+            base: MONITORINFO {
                 cbSize: u32::try_from(mem::size_of::<MONITORINFOEXW>()).unwrap(),
                 rcMonitor: RECT::default(),
                 rcWork: RECT::default(),
@@ -272,7 +273,7 @@ impl Monitor {
             },
             szDevice: [0; 32],
         };
-        if unsafe { !GetMonitorInfoW(HMONITOR(self.as_raw_hmonitor()), (&raw mut monitor_info).cast()).as_bool() } {
+        if unsafe { !GetMonitorInfoW(self.monitor, (&raw mut monitor_info).cast()).as_bool() } {
             return Err(Error::FailedToGetMonitorInfo);
         }
 
@@ -294,7 +295,7 @@ impl Monitor {
     #[inline]
     pub fn device_string(&self) -> Result<String, Error> {
         let mut monitor_info = MONITORINFOEXW {
-            monitorInfo: MONITORINFO {
+            base: MONITORINFO {
                 cbSize: u32::try_from(mem::size_of::<MONITORINFOEXW>()).unwrap(),
                 rcMonitor: RECT::default(),
                 rcWork: RECT::default(),
@@ -302,7 +303,7 @@ impl Monitor {
             },
             szDevice: [0; 32],
         };
-        if unsafe { !GetMonitorInfoW(HMONITOR(self.as_raw_hmonitor()), (&raw mut monitor_info).cast()).as_bool() } {
+        if unsafe { !GetMonitorInfoW(self.monitor, (&raw mut monitor_info).cast()).as_bool() } {
             return Err(Error::FailedToGetMonitorInfo);
         }
 
@@ -310,7 +311,7 @@ impl Monitor {
             cb: u32::try_from(mem::size_of::<DISPLAY_DEVICEW>()).unwrap(),
             DeviceName: [0; 32],
             DeviceString: [0; 128],
-            StateFlags: DISPLAY_DEVICE_STATE_FLAGS::default(),
+            StateFlags: 0,
             DeviceID: [0; 128],
             DeviceKey: [0; 128],
         };
@@ -405,9 +406,17 @@ impl Monitor {
         let mut monitors: Vec<Self> = Vec::new();
 
         unsafe {
-            EnumDisplayMonitors(None, None, Some(Self::enum_monitors_callback), LPARAM(&raw mut monitors as isize))
-                .ok()?;
-        };
+            if !EnumDisplayMonitors(
+                ptr::null_mut(),
+                ptr::null(),
+                Some(Self::enum_monitors_callback),
+                (&raw mut monitors) as LPARAM,
+            )
+            .as_bool()
+            {
+                return Err(windows_core::Error::from_thread().into());
+            }
+        }
 
         Ok(monitors)
     }
@@ -416,36 +425,34 @@ impl Monitor {
     #[inline]
     #[must_use]
     pub const fn from_raw_hmonitor(monitor: *mut std::ffi::c_void) -> Self {
-        Self { monitor: HMONITOR(monitor) }
+        Self { monitor: monitor.cast() }
     }
 
     /// Returns the raw `HMONITOR` handle of the monitor.
     #[inline]
     #[must_use]
     pub const fn as_raw_hmonitor(&self) -> *mut std::ffi::c_void {
-        self.monitor.0
+        self.monitor.cast()
     }
 
     // Callback used for enumerating all monitors.
     #[inline]
     unsafe extern "system" fn enum_monitors_callback(monitor: HMONITOR, _: HDC, _: *mut RECT, vec: LPARAM) -> BOOL {
-        let monitors = unsafe { &mut *(vec.0 as *mut Vec<Self>) };
+        let monitors = unsafe { &mut *(vec as *mut Vec<Self>) };
 
         monitors.push(Self { monitor });
 
-        TRUE
+        BOOL(TRUE)
     }
 }
 
 impl TryInto<GraphicsCaptureItemType> for Monitor {
-    type Error = windows::core::Error;
+    type Error = windows_core::Error;
 
     #[inline]
     fn try_into(self) -> Result<GraphicsCaptureItemType, Self::Error> {
-        let monitor = HMONITOR(self.as_raw_hmonitor());
-
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item = unsafe { interop.CreateForMonitor(monitor)? };
+        let interop = windows_core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item = unsafe { interop.CreateForMonitor(self.monitor)? };
 
         Ok(GraphicsCaptureItemType::Monitor((item, self)))
     }

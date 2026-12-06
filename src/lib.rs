@@ -160,8 +160,26 @@
 #![warn(clippy::multiple_crate_versions)]
 #![warn(missing_docs)]
 
+/// Generated Windows API bindings used by this crate.
+#[rustfmt::skip]
+#[allow(
+    missing_docs,
+    dead_code,
+    non_snake_case,
+    non_camel_case_types,
+    non_upper_case_globals,
+    unused_imports,
+    clippy::all,
+    clippy::nursery
+)]
+pub mod bindings;
+
 /// Exported for the trait bounds
-pub use windows::Graphics::Capture::GraphicsCaptureItem;
+pub use bindings::Windows::Graphics::Capture::GraphicsCaptureItem;
+/// Re-exported `windows-core` crate for working with COM/WinRT interfaces and errors.
+pub use windows_core;
+/// Re-exported `windows-time` crate for working with WinRT time spans.
+pub use windows_time;
 
 /// Contains safe wrapper for WinRT initialization.
 pub(crate) mod winrt;

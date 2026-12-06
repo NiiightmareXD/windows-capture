@@ -7,10 +7,14 @@ use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use ::windows_capture::bindings::Windows::Win32::{
+    D3D11_MAP_READ_WRITE, D3D11_MAPPED_SUBRESOURCE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
 use ::windows_capture::capture::{
     CaptureControl, CaptureControlError, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler,
 };
-use ::windows_capture::d3d11::{self, StagingTexture};
+use ::windows_capture::d3d11::{self, SendDirectX, StagingTexture};
 use ::windows_capture::dxgi_duplication_api::{DxgiDuplicationApi, Error as DxgiDuplicationError};
 use ::windows_capture::frame::Frame;
 use ::windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -23,12 +27,6 @@ use ::windows_capture::window::Window;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyMemoryView, PyModule};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_MAP_READ_WRITE, D3D11_MAPPED_SUBRESOURCE, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-};
 
 type PythonCaptureCallbacks = (Arc<Py<PyAny>>, Arc<Py<PyAny>>);
 
@@ -390,9 +388,9 @@ impl NativeWindowsCapture {
     }
 }
 
-type SharedDeviceContext = Arc<Mutex<ID3D11DeviceContext>>;
+type SharedDeviceContext = Arc<Mutex<SendDirectX<ID3D11DeviceContext>>>;
 
-fn lock_device_context(context: &SharedDeviceContext) -> MutexGuard<'_, ID3D11DeviceContext> {
+fn lock_device_context(context: &SharedDeviceContext) -> MutexGuard<'_, SendDirectX<ID3D11DeviceContext>> {
     context.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -416,7 +414,7 @@ pub enum NativeMappedFrameError {
     #[error("Failed to create a staging texture: {0}")]
     StagingTexture(#[from] d3d11::Error),
     #[error("Failed to map the staging texture: {0}")]
-    Map(#[source] windows::core::Error),
+    Map(#[source] windows_core::Error),
     #[error("The mapped staging texture returned a null data pointer")]
     NullDataPointer,
     #[error("The mapped frame size overflowed usize")]
@@ -427,7 +425,7 @@ pub enum NativeMappedFrameError {
 #[pyclass]
 pub struct NativeMappedFrame {
     context: SharedDeviceContext,
-    staging: StagingTexture,
+    staging: Mutex<StagingTexture>,
     ptr: usize,
     len: usize,
     width: u32,
@@ -453,9 +451,11 @@ impl NativeMappedFrame {
         {
             let context_guard = lock_device_context(&context);
             unsafe {
-                context_guard.CopyResource(staging.texture(), texture);
+                context_guard.0.CopyResource(staging.texture(), texture);
                 context_guard
+                    .0
                     .Map(staging.texture(), 0, D3D11_MAP_READ_WRITE, 0, Some(&mut mapped))
+                    .ok()
                     .map_err(NativeMappedFrameError::Map)?;
             }
         }
@@ -464,7 +464,7 @@ impl NativeMappedFrame {
 
         let mut frame = Self {
             context,
-            staging,
+            staging: Mutex::new(staging),
             ptr: mapped.pData as usize,
             len: 0,
             width,
@@ -489,15 +489,16 @@ impl NativeMappedFrame {
 
 impl Drop for NativeMappedFrame {
     fn drop(&mut self) {
-        if self.staging.is_mapped() {
+        let staging = self.staging.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if staging.is_mapped() {
             let context = Arc::clone(&self.context);
             let context_guard = lock_device_context(&context);
             unsafe {
-                context_guard.Unmap(self.staging.texture(), 0);
+                context_guard.0.Unmap(staging.texture(), 0);
             }
             drop(context_guard);
 
-            self.staging.set_mapped(false);
+            staging.set_mapped(false);
             self.ptr = 0;
             self.len = 0;
         }
@@ -582,7 +583,7 @@ pub enum InnerNativeWindowsCaptureError {
     #[error("Mapped frame error: {0}")]
     MappedFrameError(#[from] NativeMappedFrameError),
     #[error("Windows API error: {0}")]
-    WindowsApiError(windows::core::Error),
+    WindowsApiError(windows_core::Error),
 }
 
 impl GraphicsCaptureApiHandler for InnerNativeWindowsCapture {
@@ -602,8 +603,11 @@ impl GraphicsCaptureApiHandler for InnerNativeWindowsCapture {
     ) -> Result<(), Self::Error> {
         let width = frame.width();
         let height = frame.height();
-        let timestamp = frame.timestamp().map_err(InnerNativeWindowsCaptureError::WindowsApiError)?.Duration;
-        let context = self.context.get_or_insert_with(|| Arc::new(Mutex::new(frame.device_context().clone()))).clone();
+        let timestamp = frame.timestamp().map_err(InnerNativeWindowsCaptureError::WindowsApiError)?.ticks();
+        let context = self
+            .context
+            .get_or_insert_with(|| Arc::new(Mutex::new(SendDirectX::new(frame.device_context().clone()))))
+            .clone();
         let mapped_frame = NativeMappedFrame::map_texture(
             frame.device(),
             context,
@@ -656,7 +660,7 @@ pub struct NativeDxgiDuplication {
 impl NativeDxgiDuplication {
     fn new_duplication(monitor: Monitor) -> Result<(DxgiDuplicationApi, SharedDeviceContext), DxgiDuplicationError> {
         let duplication = DxgiDuplicationApi::new(monitor)?;
-        let context = Arc::new(Mutex::new(duplication.device_context().clone()));
+        let context = Arc::new(Mutex::new(SendDirectX::new(duplication.device_context().clone())));
 
         Ok((duplication, context))
     }

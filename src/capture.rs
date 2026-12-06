@@ -1,21 +1,19 @@
-use std::mem;
 use std::os::windows::prelude::AsRawHandle;
 use std::sync::atomic::{self, AtomicBool};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
+use std::{mem, ptr};
 
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{ERROR_INVALID_THREAD_ID, HANDLE, LPARAM, WPARAM};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
-use windows::Win32::System::Threading::{GetCurrentThreadId, GetThreadId};
-use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostQuitMessage, PostThreadMessageW, TranslateMessage, WM_QUIT,
-};
-use windows::core::Result as WindowsResult;
+use windows_core::Interface;
 use windows_future::AsyncActionCompletedHandler;
+
+use crate::bindings::Windows::System::DispatcherQueueController;
+use crate::bindings::Windows::Win32::{
+    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatchMessageW, DispatcherQueueOptions,
+    ERROR_INVALID_THREAD_ID, GetCurrentThreadId, GetLastError, GetMessageW, GetThreadId, ID3D11Device,
+    ID3D11DeviceContext, MSG, PostQuitMessage, PostThreadMessageW, TranslateMessage, WM_QUIT,
+};
 
 use crate::d3d11::{self, create_d3d_device};
 use crate::frame::Frame;
@@ -31,11 +29,20 @@ const fn dispatcher_queue_options() -> DispatcherQueueOptions {
     }
 }
 
+fn create_dispatcher_queue_controller() -> windows_core::Result<DispatcherQueueController> {
+    let mut raw = ptr::null_mut();
+    unsafe { CreateDispatcherQueueController(dispatcher_queue_options(), &mut raw).ok()? };
+    if raw.is_null() {
+        return Err(windows_core::Error::empty());
+    }
+    Ok(unsafe { DispatcherQueueController::from_raw(raw) })
+}
+
 fn run_message_loop<E>() -> Result<(), GraphicsCaptureApiError<E>> {
     let mut message = MSG::default();
 
     loop {
-        match unsafe { GetMessageW(&mut message, None, 0, 0).0 } {
+        match unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0).0 } {
             -1 => return Err(GraphicsCaptureApiError::FailedToRunMessageLoop),
             0 => return Ok(()),
             _ => unsafe {
@@ -173,7 +180,6 @@ impl<T: GraphicsCaptureApiHandler + Send + 'static, E> CaptureControl<T, E> {
 
         if let Some(thread_handle) = self.thread_handle.take() {
             let handle = thread_handle.as_raw_handle();
-            let handle = HANDLE(handle);
             let thread_id = unsafe { GetThreadId(handle) };
 
             if thread_id == 0 {
@@ -186,20 +192,19 @@ impl<T: GraphicsCaptureApiHandler + Send + 'static, E> CaptureControl<T, E> {
             }
 
             loop {
-                match unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default()) } {
-                    Ok(()) => break,
-                    Err(error) => {
-                        if thread_handle.is_finished() {
-                            break;
-                        }
-
-                        if error.code() != windows::core::HRESULT::from_win32(ERROR_INVALID_THREAD_ID.0) {
-                            return Err(CaptureControlError::FailedToPostThreadMessage);
-                        }
-
-                        thread::yield_now();
-                    }
+                if unsafe { PostThreadMessageW(thread_id, WM_QUIT as u32, 0, 0) }.as_bool() {
+                    break;
                 }
+
+                if thread_handle.is_finished() {
+                    break;
+                }
+
+                if unsafe { GetLastError() } != ERROR_INVALID_THREAD_ID as u32 {
+                    return Err(CaptureControlError::FailedToPostThreadMessage);
+                }
+
+                thread::yield_now();
             }
 
             join_capture_thread(thread_handle)?;
@@ -297,10 +302,8 @@ pub trait GraphicsCaptureApiHandler: Sized {
         let _winrt = WinRT::new().map_err(|_| GraphicsCaptureApiError::FailedToInitWinRT)?;
 
         // Create a dispatcher queue for the current thread
-        let controller = unsafe {
-            CreateDispatcherQueueController(dispatcher_queue_options())
-                .map_err(|_| GraphicsCaptureApiError::FailedToCreateDispatcherQueueController)?
-        };
+        let controller = create_dispatcher_queue_controller()
+            .map_err(|_| GraphicsCaptureApiError::FailedToCreateDispatcherQueueController)?;
 
         // Get current thread ID
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -341,7 +344,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
             controller.ShutdownQueueAsync().map_err(|_| GraphicsCaptureApiError::FailedToShutdownDispatcherQueue)?;
 
         async_action
-            .SetCompleted(&AsyncActionCompletedHandler::new(move |_, _| -> WindowsResult<()> {
+            .SetCompleted(&AsyncActionCompletedHandler::new(move |_, _| {
                 unsafe { PostQuitMessage(0) };
                 Ok(())
             }))
@@ -379,10 +382,8 @@ pub trait GraphicsCaptureApiHandler: Sized {
             let _winrt = WinRT::new().map_err(|_| GraphicsCaptureApiError::FailedToInitWinRT)?;
 
             // Create a dispatcher queue for the current thread
-            let controller = unsafe {
-                CreateDispatcherQueueController(dispatcher_queue_options())
-                    .map_err(|_| GraphicsCaptureApiError::FailedToCreateDispatcherQueueController)?
-            };
+            let controller = create_dispatcher_queue_controller()
+                .map_err(|_| GraphicsCaptureApiError::FailedToCreateDispatcherQueueController)?;
 
             // Get current thread ID
             let thread_id = unsafe { GetCurrentThreadId() };
@@ -435,7 +436,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
                 .map_err(|_| GraphicsCaptureApiError::FailedToShutdownDispatcherQueue)?;
 
             async_action
-                .SetCompleted(&AsyncActionCompletedHandler::new(move |_, _| -> Result<(), windows::core::Error> {
+                .SetCompleted(&AsyncActionCompletedHandler::new(move |_, _| {
                     unsafe { PostQuitMessage(0) };
                     Ok(())
                 }))

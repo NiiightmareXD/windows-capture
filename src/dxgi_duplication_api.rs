@@ -30,19 +30,15 @@ use std::path::Path;
 use std::{fs, io};
 
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use windows::Win32::Foundation::E_ACCESSDENIED;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+use windows_core::Interface;
+
+use crate::bindings::Windows::Win32::{
+    D3D11_BOX, D3D11_TEXTURE2D_DESC, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, E_ACCESSDENIED,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, IDXGIDevice4, IDXGIOutput6, IDXGIOutputDuplication,
+    SetProcessDpiAwarenessContext,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-};
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIDevice4, IDXGIOutput6, IDXGIOutputDuplication,
-};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::core::Interface;
 
 use crate::d3d11::{MappedStagingTexture, StagingTexture, create_d3d_device, unmap_staging_texture};
 use crate::encoder::{ImageEncoder, ImageEncoderError, ImageEncoderPixelFormat, ImageFormat};
@@ -84,7 +80,7 @@ pub enum Error {
     IoError(#[from] io::Error),
     /// Windows API error.
     #[error("Windows API error: {0}")]
-    WindowsError(#[from] windows::core::Error),
+    WindowsError(#[from] windows_core::Error),
 }
 
 /// Supported DXGI formats for duplication.
@@ -123,11 +119,12 @@ pub struct DxgiDuplicationApi {
 }
 
 fn enable_per_monitor_dpi_awareness() -> Result<(), Error> {
-    match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
-        Ok(()) => Ok(()),
-        Err(error) if error.code() == E_ACCESSDENIED => Ok(()),
-        Err(error) => Err(Error::WindowsError(error)),
+    if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.as_bool() {
+        return Ok(());
     }
+
+    let error = windows_core::Error::from_thread();
+    if error.code() == E_ACCESSDENIED { Ok(()) } else { Err(Error::WindowsError(error)) }
 }
 
 fn find_output_for_monitor(dxgi_device: &IDXGIDevice4, monitor: Monitor) -> Result<IDXGIOutput6, Error> {
@@ -137,8 +134,9 @@ fn find_output_for_monitor(dxgi_device: &IDXGIDevice4, monitor: Monitor) -> Resu
     loop {
         match unsafe { adapter.EnumOutputs(index) } {
             Ok(output) => {
-                let desc = unsafe { output.GetDesc()? };
-                if desc.Monitor.0 == monitor.as_raw_hmonitor() {
+                let mut desc = DXGI_OUTPUT_DESC::default();
+                unsafe { output.GetDesc(&mut desc).ok()? };
+                if desc.Monitor.cast::<std::ffi::c_void>() == monitor.as_raw_hmonitor() {
                     return Ok(output.cast::<IDXGIOutput6>()?);
                 }
                 index += 1;
@@ -172,7 +170,7 @@ impl DxgiDuplicationApi {
             return Ok(());
         }
 
-        match unsafe { self.duplication.ReleaseFrame() } {
+        match unsafe { self.duplication.ReleaseFrame() }.ok() {
             Ok(()) => {
                 self.is_holding_frame = false;
                 Ok(())
@@ -194,8 +192,11 @@ impl DxgiDuplicationApi {
         let output = self.output.clone();
         drop(self);
 
-        let duplication = unsafe { output.DuplicateOutput1(&d3d_device, 0, supported_formats)? };
-        let duplication_desc = unsafe { duplication.GetDesc() };
+        let duplication = unsafe {
+            output.DuplicateOutput1(&d3d_device, 0, supported_formats.len() as u32, supported_formats.as_ptr())?
+        };
+        let mut duplication_desc = DXGI_OUTDUPL_DESC::default();
+        unsafe { duplication.GetDesc(&mut duplication_desc) };
 
         Ok(Self {
             d3d_device,
@@ -221,10 +222,18 @@ impl DxgiDuplicationApi {
         enable_per_monitor_dpi_awareness()?;
 
         // Restrict the duplication to the crate-supported DXGI formats.
-        let duplication = unsafe { output.DuplicateOutput1(&d3d_device, 0, &DEFAULT_DUPLICATION_FORMATS)? };
+        let duplication = unsafe {
+            output.DuplicateOutput1(
+                &d3d_device,
+                0,
+                DEFAULT_DUPLICATION_FORMATS.len() as u32,
+                DEFAULT_DUPLICATION_FORMATS.as_ptr(),
+            )?
+        };
 
         // Get the duplication description to determine the format for our internal texture.
-        let duplication_desc = unsafe { duplication.GetDesc() };
+        let mut duplication_desc = DXGI_OUTDUPL_DESC::default();
+        unsafe { duplication.GetDesc(&mut duplication_desc) };
 
         Ok(Self {
             d3d_device,
@@ -252,10 +261,13 @@ impl DxgiDuplicationApi {
         enable_per_monitor_dpi_awareness()?;
 
         // Create the duplication for this output using the supplied D3D11 device.
-        let duplication = unsafe { output.DuplicateOutput1(&d3d_device, 0, &supported_formats)? };
+        let duplication = unsafe {
+            output.DuplicateOutput1(&d3d_device, 0, supported_formats.len() as u32, supported_formats.as_ptr())?
+        };
 
         // Get the duplication description to determine the format for our internal texture.
-        let duplication_desc = unsafe { duplication.GetDesc() };
+        let mut duplication_desc = DXGI_OUTDUPL_DESC::default();
+        unsafe { duplication.GetDesc(&mut duplication_desc) };
 
         Ok(Self {
             d3d_device,
@@ -282,44 +294,42 @@ impl DxgiDuplicationApi {
         self.recreate_with_formats(&supported_formats)
     }
 
-    /// Gets the underlying [`windows::Win32::Graphics::Direct3D11::ID3D11Device`] associated with
-    /// this object.
+    /// Gets the underlying [`ID3D11Device`] associated with this object.
     #[inline]
     #[must_use]
     pub const fn device(&self) -> &ID3D11Device {
         &self.d3d_device
     }
 
-    /// Gets the underlying [`windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext`] used for
-    /// GPU operations.
+    /// Gets the underlying [`ID3D11DeviceContext`] used for GPU operations.
     #[inline]
     #[must_use]
     pub const fn device_context(&self) -> &ID3D11DeviceContext {
         &self.d3d_device_context
     }
 
-    /// Gets the underlying [`windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication`] interface.
+    /// Gets the underlying [`IDXGIOutputDuplication`] interface.
     #[inline]
     #[must_use]
     pub const fn duplication(&self) -> &IDXGIOutputDuplication {
         &self.duplication
     }
 
-    /// Gets the [`windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_DESC`] of the duplication.
+    /// Gets the [`DXGI_OUTDUPL_DESC`] of the duplication.
     #[inline]
     #[must_use]
     pub const fn duplication_desc(&self) -> &DXGI_OUTDUPL_DESC {
         &self.duplication_desc
     }
 
-    /// Gets the underlying [`windows::Win32::Graphics::Dxgi::IDXGIDevice4`] interface.
+    /// Gets the underlying [`IDXGIDevice4`] interface.
     #[inline]
     #[must_use]
     pub const fn dxgi_device(&self) -> &IDXGIDevice4 {
         &self.dxgi_device
     }
 
-    /// Gets the underlying [`windows::Win32::Graphics::Dxgi::IDXGIOutput6`] interface.
+    /// Gets the underlying [`IDXGIOutput6`] interface.
     #[inline]
     #[must_use]
     pub const fn output(&self) -> &IDXGIOutput6 {
@@ -381,14 +391,13 @@ impl DxgiDuplicationApi {
     #[inline]
     pub fn acquire_next_frame(&mut self, timeout_ms: u32) -> Result<DxgiDuplicationFrame<'_>, Error> {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
 
         // Release the previous frame if we were holding one
         self.release_frame_if_needed()?;
 
         // Acquire frame
-        match unsafe { self.duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) } {
-            Ok(()) => (),
+        let resource = match unsafe { self.duplication.AcquireNextFrame(timeout_ms, &mut frame_info) } {
+            Ok(resource) => resource,
             Err(e) => {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Err(Error::Timeout);
@@ -398,10 +407,8 @@ impl DxgiDuplicationApi {
                     return Err(Error::WindowsError(e));
                 }
             }
-        }
+        };
         self.is_holding_frame = true;
-
-        let resource = resource.ok_or(Error::UnexpectedNullResult("an acquired DXGI frame resource"))?;
 
         // Convert the resource to an ID3D11Texture2D.
         let frame_texture = resource.cast::<ID3D11Texture2D>()?;
@@ -487,15 +494,14 @@ impl<'a> DxgiDuplicationFrame<'a> {
         self.duplication
     }
 
-    /// Gets the underlying [`windows::Win32::Graphics::Direct3D11::ID3D11Texture2D`] interface.
+    /// Gets the underlying [`ID3D11Texture2D`] interface.
     #[inline]
     #[must_use]
     pub const fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
     }
 
-    /// Gets the [`windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC`] of the underlying
-    /// texture.
+    /// Gets the [`D3D11_TEXTURE2D_DESC`] of the underlying texture.
     #[inline]
     #[must_use]
     pub const fn texture_desc(&self) -> &D3D11_TEXTURE2D_DESC {

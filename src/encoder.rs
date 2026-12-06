@@ -1,40 +1,36 @@
 use std::fs::{self, File};
 use std::path::Path;
+use std::ptr;
 use std::sync::atomic::{self, AtomicBool};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use parking_lot::Mutex;
-use windows::Foundation::{PropertyValue, TimeSpan, TypedEventHandler};
-use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
-use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
-use windows::Media::Core::{
-    AudioStreamDescriptor, MediaStreamSample, MediaStreamSource, MediaStreamSourceSampleRequestedEventArgs,
-    MediaStreamSourceStartingEventArgs, VideoStreamDescriptor,
+use windows_core::{EventRevoker, GUID, HSTRING, IInspectable, Interface};
+use windows_time::TimeSpan;
+
+use crate::bindings::Windows::Foundation::PropertyValue;
+use crate::bindings::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
+use crate::bindings::Windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
+use crate::bindings::Windows::Media::Core::{
+    AudioStreamDescriptor, MediaStreamSample, MediaStreamSource, VideoStreamDescriptor,
 };
-use windows::Media::MediaProperties::{
-    AudioEncodingProperties, ContainerEncodingProperties, MediaEncodingProfile, MediaEncodingSubtypes,
-    VideoEncodingProperties,
+use crate::bindings::Windows::Media::MediaProperties::{
+    AudioEncodingProperties, ContainerEncodingProperties, IMediaEncodingProperties, MediaEncodingProfile,
+    MediaEncodingSubtypes, VideoEncodingProperties,
 };
-use windows::Media::Transcoding::MediaTranscoder;
-use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Storage::Streams::{DataReader, IRandomAccessStream, InMemoryRandomAccessStream};
-use windows::Storage::{FileAccessMode, StorageFile};
-use windows::System::Threading::{ThreadPool, WorkItemHandler, WorkItemOptions, WorkItemPriority};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    ID3D11Device, ID3D11RenderTargetView, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGISurface;
-use windows::Win32::Media::MediaFoundation::{
+use crate::bindings::Windows::Media::Transcoding::{IMediaTranscoder2, MediaTranscoder};
+use crate::bindings::Windows::Security::Cryptography::CryptographicBuffer;
+use crate::bindings::Windows::Storage::Streams::{DataReader, IRandomAccessStream, InMemoryRandomAccessStream};
+use crate::bindings::Windows::Storage::{FileAccessMode, StorageFile};
+use crate::bindings::Windows::System::Threading::{ThreadPool, WorkItemHandler, WorkItemOptions, WorkItemPriority};
+use crate::bindings::Windows::Win32::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
-    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+    CreateDirect3D11SurfaceFromDXGISurface, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, DXGI_FORMAT, DXGI_SAMPLE_DESC, ID3D11Device, ID3D11RenderTargetView,
+    ID3D11Texture2D, IDXGISurface, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
     eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
 };
-use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
-use windows::core::{HSTRING, Interface};
 
 use crate::d3d11::SendDirectX;
 use crate::frame::Frame;
@@ -63,9 +59,9 @@ pub enum ImageEncoderError {
     IntConversionError(#[from] std::num::TryFromIntError),
     /// A Windows Runtime/Win32 API call failed.
     ///
-    /// Wraps [`windows::core::Error`].
+    /// Wraps [`windows_core::Error`].
     #[error("Windows API error: {0}")]
-    WindowsError(#[from] windows::core::Error),
+    WindowsError(#[from] windows_core::Error),
 }
 
 #[derive(Eq, PartialEq, Clone, Copy, Debug)]
@@ -118,7 +114,7 @@ pub enum ImageEncoderPixelFormat {
 /// std::fs::write("example.png", png_bytes).unwrap();
 /// ```
 pub struct ImageEncoder {
-    encoder: windows::core::GUID,
+    encoder: GUID,
     pixel_format: BitmapPixelFormat,
 }
 
@@ -190,9 +186,9 @@ impl ImageEncoder {
 pub enum VideoEncoderError {
     /// A Windows Runtime/Win32 API call failed.
     ///
-    /// Wraps [`windows::core::Error`].
+    /// Wraps [`windows_core::Error`].
     #[error("Windows API error: {0}")]
-    WindowsError(#[from] windows::core::Error),
+    WindowsError(#[from] windows_core::Error),
     /// Failed to send a video sample into the internal pipeline.
     ///
     /// Typically indicates the internal channel is closed.
@@ -361,7 +357,8 @@ impl VideoSettingsBuilder {
 
     fn build(self) -> Result<(VideoEncodingProperties, bool), VideoEncoderError> {
         let properties = VideoEncodingProperties::new()?;
-        properties.SetSubtype(&self.sub_type.to_hstring())?;
+        let media_properties = properties.cast::<IMediaEncodingProperties>()?;
+        media_properties.SetSubtype(self.sub_type.as_str())?;
         properties.SetBitrate(self.bitrate)?;
         properties.SetWidth(self.width)?;
         properties.SetHeight(self.height)?;
@@ -372,7 +369,7 @@ impl VideoSettingsBuilder {
 
         // The transcoder hands CODECAPI values in the property bag to the encoder.
         if let Some(rate_control) = self.rate_control {
-            let bag = properties.Properties()?;
+            let bag = media_properties.Properties()?;
             let mode = match rate_control {
                 VideoRateControl::ConstantBitrate => eAVEncCommonRateControlMode_CBR,
                 VideoRateControl::VariableBitrate => eAVEncCommonRateControlMode_UnconstrainedVBR,
@@ -385,7 +382,7 @@ impl VideoSettingsBuilder {
                     eAVEncCommonRateControlMode_Quality
                 }
             };
-            bag.Insert(CODECAPI_AVEncCommonRateControlMode, &PropertyValue::CreateUInt32(mode.0 as u32)?)?;
+            bag.Insert(CODECAPI_AVEncCommonRateControlMode, &PropertyValue::CreateUInt32(mode as u32)?)?;
         }
 
         Ok((properties, self.disabled))
@@ -459,7 +456,7 @@ impl AudioSettingsBuilder {
         properties.SetChannelCount(self.channel_count)?;
         properties.SetSampleRate(self.sample_rate)?;
         properties.SetBitsPerSample(self.bit_per_sample)?;
-        properties.SetSubtype(&self.sub_type.to_hstring())?;
+        properties.cast::<IMediaEncodingProperties>()?.SetSubtype(self.sub_type.as_str())?;
         Ok((properties, self.disabled))
     }
 }
@@ -488,7 +485,7 @@ impl ContainerSettingsBuilder {
     }
     fn build(self) -> Result<ContainerEncodingProperties, VideoEncoderError> {
         let properties = ContainerEncodingProperties::new()?;
-        properties.SetSubtype(&self.sub_type.to_hstring())?;
+        properties.cast::<IMediaEncodingProperties>()?.SetSubtype(self.sub_type.as_str())?;
         Ok(properties)
     }
 }
@@ -547,9 +544,8 @@ pub enum VideoSettingsSubType {
     YV12,
 }
 impl VideoSettingsSubType {
-    /// Returns the Windows Media subtype identifier string for this [`VideoSettingsSubType`].
-    pub fn to_hstring(&self) -> HSTRING {
-        let s = match self {
+    const fn as_str(&self) -> &'static str {
+        match self {
             Self::ARGB32 => "ARGB32",
             Self::BGRA8 => "BGRA8",
             Self::D16 => "D16",
@@ -572,8 +568,12 @@ impl VideoSettingsSubType {
             Self::VP9 => "VP9",
             Self::YUY2 => "YUY2",
             Self::YV12 => "YV12",
-        };
-        HSTRING::from(s)
+        }
+    }
+
+    /// Returns the Windows Media subtype identifier string for this [`VideoSettingsSubType`].
+    pub fn to_hstring(&self) -> HSTRING {
+        HSTRING::from(self.as_str())
     }
 }
 
@@ -624,9 +624,8 @@ pub enum AudioSettingsSubType {
     Vorbis,
 }
 impl AudioSettingsSubType {
-    /// Returns the Windows Media subtype identifier string for this [`AudioSettingsSubType`].
-    pub fn to_hstring(&self) -> HSTRING {
-        let s = match self {
+    const fn as_str(&self) -> &'static str {
+        match self {
             Self::AAC => "AAC",
             Self::AC3 => "AC3",
             Self::AACADTS => "AACADTS",
@@ -648,8 +647,12 @@ impl AudioSettingsSubType {
             Self::WMA8 => "WMA8",
             Self::WMA9 => "WMA9",
             Self::Vorbis => "Vorbis",
-        };
-        HSTRING::from(s)
+        }
+    }
+
+    /// Returns the Windows Media subtype identifier string for this [`AudioSettingsSubType`].
+    pub fn to_hstring(&self) -> HSTRING {
+        HSTRING::from(self.as_str())
     }
 }
 
@@ -680,22 +683,26 @@ pub enum ContainerSettingsSubType {
     FLAC,
 }
 impl ContainerSettingsSubType {
+    const fn as_str(&self) -> &'static str {
+        match self {
+            Self::ASF => "ASF",
+            Self::MP3 => "MP3",
+            Self::MPEG4 => "MPEG4",
+            Self::AVI => "AVI",
+            Self::MPEG2 => "MPEG2",
+            Self::WAVE => "WAVE",
+            Self::AACADTS => "AACADTS",
+            Self::ADTS => "ADTS",
+            Self::GP3 => "3GP",
+            Self::AMR => "AMR",
+            Self::FLAC => "FLAC",
+        }
+    }
+
     /// Returns the Windows Media container subtype identifier string for this
     /// [`ContainerSettingsSubType`].
     pub fn to_hstring(&self) -> HSTRING {
-        match self {
-            Self::ASF => HSTRING::from("ASF"),
-            Self::MP3 => HSTRING::from("MP3"),
-            Self::MPEG4 => HSTRING::from("MPEG4"),
-            Self::AVI => HSTRING::from("AVI"),
-            Self::MPEG2 => HSTRING::from("MPEG2"),
-            Self::WAVE => HSTRING::from("WAVE"),
-            Self::AACADTS => HSTRING::from("AACADTS"),
-            Self::ADTS => HSTRING::from("ADTS"),
-            Self::GP3 => HSTRING::from("3GP"),
-            Self::AMR => HSTRING::from("AMR"),
-            Self::FLAC => HSTRING::from("FLAC"),
-        }
+        HSTRING::from(self.as_str())
     }
 }
 
@@ -740,10 +747,10 @@ pub struct VideoEncoder {
     frame_sender: mpsc::Sender<Option<(VideoEncoderSource, TimeSpan)>>,
     audio_sender: mpsc::Sender<Option<(AudioEncoderSource, TimeSpan)>>,
 
-    // MSS event tokens
-    sample_requested: i64,
-    media_stream_source: MediaStreamSource,
-    starting: i64,
+    // MSS event revokers
+    sample_requested: Option<EventRevoker>,
+    _media_stream_source: MediaStreamSource,
+    starting: Option<EventRevoker>,
 
     // Transcode worker
     transcode_thread: Option<JoinHandle<Result<(), VideoEncoderError>>>,
@@ -778,28 +785,33 @@ impl VideoEncoder {
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT(format as i32),
+            Format: format as DXGI_FORMAT,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE) as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
 
         let mut texture = None;
         unsafe {
-            device.CreateTexture2D(&texture_desc, None, Some(&mut texture))?;
+            device.CreateTexture2D(&texture_desc, None, Some(&mut texture)).ok()?;
         }
         let texture = texture.expect("CreateTexture2D returned None");
 
         let mut render_target = None;
         unsafe {
-            device.CreateRenderTargetView(&texture, None, Some(&mut render_target))?;
+            device.CreateRenderTargetView(&texture, None, Some(&mut render_target)).ok()?;
         }
         let render_target_view = render_target.map(SendDirectX::new);
 
         let dxgi_surface: IDXGISurface = texture.cast()?;
-        let inspectable = unsafe { CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)? };
+        let mut raw = ptr::null_mut();
+        unsafe { CreateDirect3D11SurfaceFromDXGISurface(dxgi_surface.as_raw(), &mut raw).ok()? };
+        if raw.is_null() {
+            return Err(VideoEncoderError::WindowsError(windows_core::Error::empty()));
+        }
+        let inspectable = unsafe { IInspectable::from_raw(raw) };
         let surface: IDirect3DSurface = inspectable.cast()?;
 
         Ok(CachedSurface {
@@ -820,97 +832,100 @@ impl VideoEncoder {
         audio_receiver: AudioFrameReceiver,
         audio_block_align: u32,
         audio_sample_rate: u32,
-    ) -> Result<i64, VideoEncoderError> {
-        let token = media_stream_source.SampleRequested(&TypedEventHandler::<
-            MediaStreamSource,
-            MediaStreamSourceSampleRequestedEventArgs,
-        >::new(move |_, sample_requested| {
-            let sample_requested = sample_requested
-                .as_ref()
-                .expect("MediaStreamSource SampleRequested parameter was None. This should not happen.");
+    ) -> Result<EventRevoker, VideoEncoderError> {
+        let revoker = media_stream_source.SampleRequested(move |_, sample_requested| {
+            let _ = (|| -> windows_core::Result<()> {
+                let sample_requested = sample_requested
+                    .as_ref()
+                    .expect("MediaStreamSource SampleRequested parameter was None. This should not happen.");
 
-            let request = sample_requested.Request()?;
-            let is_audio = request.StreamDescriptor()?.cast::<AudioStreamDescriptor>().is_ok();
+                let request = sample_requested.Request()?;
+                let is_audio = request.StreamDescriptor()?.cast::<AudioStreamDescriptor>().is_ok();
 
-            // Always offload blocking work to the thread pool; never block the MSS event
-            // thread.
-            let deferral = request.GetDeferral()?;
+                // Always offload blocking work to the thread pool; never block the MSS event
+                // thread.
+                let deferral = request.GetDeferral()?;
 
-            if is_audio {
-                if is_audio_disabled {
+                if is_audio {
+                    if is_audio_disabled {
+                        request.SetSample(None)?;
+                        deferral.Complete()?;
+                    } else {
+                        let request_clone = request;
+                        let audio_receiver = audio_receiver.clone();
+                        ThreadPool::RunWithPriorityAndOptionsAsync(
+                            &WorkItemHandler::new(move |_| {
+                                let _ = (|| -> windows_core::Result<()> {
+                                    let value = audio_receiver.lock().recv();
+                                    match value {
+                                        Ok(Some((source, timestamp))) => {
+                                            let sample = match source {
+                                                AudioEncoderSource::Buffer(bytes) => {
+                                                    let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
+                                                    let sample = MediaStreamSample::CreateFromBuffer(&buf, timestamp)?;
+                                                    // Duration = (frames / sample_rate) in 100ns ticks
+                                                    // frames = bytes / block_align
+                                                    let frames = (bytes.len() as u32) / audio_block_align;
+                                                    let duration_ticks =
+                                                        (frames as i64) * 10_000_000i64 / (audio_sample_rate as i64);
+                                                    sample.SetDuration(TimeSpan::from_ticks(duration_ticks))?;
+                                                    sample
+                                                }
+                                            };
+                                            request_clone.SetSample(&sample)?;
+                                        }
+                                        Ok(None) | Err(_) => {
+                                            request_clone.SetSample(None)?;
+                                        }
+                                    }
+                                    deferral.Complete()?;
+                                    Ok(())
+                                })();
+                            }),
+                            WorkItemPriority::Normal,
+                            WorkItemOptions::None,
+                        )?;
+                    }
+                } else if is_video_disabled {
                     request.SetSample(None)?;
                     deferral.Complete()?;
                 } else {
                     let request_clone = request;
-                    let audio_receiver = audio_receiver.clone();
+                    let frame_receiver = frame_receiver.clone();
                     ThreadPool::RunWithPriorityAndOptionsAsync(
                         &WorkItemHandler::new(move |_| {
-                            let value = audio_receiver.lock().recv();
-                            match value {
-                                Ok(Some((source, timestamp))) => {
-                                    let sample = match source {
-                                        AudioEncoderSource::Buffer(bytes) => {
-                                            let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
-                                            let sample = MediaStreamSample::CreateFromBuffer(&buf, timestamp)?;
-                                            // Duration = (frames / sample_rate) in 100ns ticks
-                                            // frames = bytes / block_align
-                                            let frames = (bytes.len() as u32) / audio_block_align;
-                                            let duration_ticks =
-                                                (frames as i64) * 10_000_000i64 / (audio_sample_rate as i64);
-                                            sample.SetDuration(TimeSpan { Duration: duration_ticks })?;
-                                            sample
-                                        }
-                                    };
-                                    request_clone.SetSample(&sample)?;
+                            let _ = (|| -> windows_core::Result<()> {
+                                let value = frame_receiver.lock().recv();
+                                match value {
+                                    Ok(Some((source, timestamp))) => {
+                                        let sample = match source {
+                                            VideoEncoderSource::DirectX(surface) => {
+                                                MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?
+                                            }
+                                            VideoEncoderSource::Buffer(bytes) => {
+                                                let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
+                                                MediaStreamSample::CreateFromBuffer(&buf, timestamp)?
+                                            }
+                                        };
+                                        request_clone.SetSample(&sample)?;
+                                    }
+                                    Ok(None) | Err(_) => {
+                                        request_clone.SetSample(None)?;
+                                    }
                                 }
-                                Ok(None) | Err(_) => {
-                                    request_clone.SetSample(None)?;
-                                }
-                            }
-                            deferral.Complete()?;
-                            Ok(())
+                                deferral.Complete()?;
+                                Ok(())
+                            })();
                         }),
                         WorkItemPriority::Normal,
                         WorkItemOptions::None,
                     )?;
                 }
-            } else if is_video_disabled {
-                request.SetSample(None)?;
-                deferral.Complete()?;
-            } else {
-                let request_clone = request;
-                let frame_receiver = frame_receiver.clone();
-                ThreadPool::RunWithPriorityAndOptionsAsync(
-                    &WorkItemHandler::new(move |_| {
-                        let value = frame_receiver.lock().recv();
-                        match value {
-                            Ok(Some((source, timestamp))) => {
-                                let sample = match source {
-                                    VideoEncoderSource::DirectX(surface) => {
-                                        MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?
-                                    }
-                                    VideoEncoderSource::Buffer(bytes) => {
-                                        let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
-                                        MediaStreamSample::CreateFromBuffer(&buf, timestamp)?
-                                    }
-                                };
-                                request_clone.SetSample(&sample)?;
-                            }
-                            Ok(None) | Err(_) => {
-                                request_clone.SetSample(None)?;
-                            }
-                        }
-                        deferral.Complete()?;
-                        Ok(())
-                    }),
-                    WorkItemPriority::Normal,
-                    WorkItemOptions::None,
-                )?;
-            }
 
-            Ok(())
-        }))?;
-        Ok(token)
+                Ok(())
+            })();
+        })?;
+        Ok(revoker)
     }
 
     /// Constructs a new `VideoEncoder` that writes to a file path.
@@ -959,17 +974,17 @@ impl VideoEncoder {
         let media_stream_source =
             MediaStreamSource::CreateFromDescriptors(&video_stream_descriptor, &audio_stream_descriptor)?;
         // Keep a modest buffer (30ms)
-        media_stream_source.SetBufferTime(Duration::from_millis(30).into())?;
+        media_stream_source.SetBufferTime(TimeSpan::from_millis(30))?;
 
-        let starting = media_stream_source.Starting(&TypedEventHandler::<
-            MediaStreamSource,
-            MediaStreamSourceStartingEventArgs,
-        >::new(move |_, stream_start| {
-            let stream_start =
-                stream_start.as_ref().expect("MediaStreamSource Starting parameter was None. This should not happen.");
-            stream_start.Request()?.SetActualStartPosition(TimeSpan { Duration: 0 })?;
-            Ok(())
-        }))?;
+        let starting = media_stream_source.Starting(move |_, stream_start| {
+            let _ = (|| -> windows_core::Result<()> {
+                let stream_start = stream_start
+                    .as_ref()
+                    .expect("MediaStreamSource Starting parameter was None. This should not happen.");
+                stream_start.Request()?.SetActualStartPosition(TimeSpan::from_ticks(0))?;
+                Ok(())
+            })();
+        })?;
 
         let (frame_sender, frame_receiver_raw) = mpsc::channel::<Option<(VideoEncoderSource, TimeSpan)>>();
         let (audio_sender, audio_receiver_raw) = mpsc::channel::<Option<(AudioEncoderSource, TimeSpan)>>();
@@ -992,13 +1007,12 @@ impl VideoEncoder {
 
         File::create(path)?;
         let path = fs::canonicalize(path)?.to_string_lossy()[4..].to_string();
-        let path = Path::new(&path);
-        let path = &HSTRING::from(path.as_os_str().to_os_string());
 
-        let file = StorageFile::GetFileFromPathAsync(path)?.join()?;
+        let file = StorageFile::GetFileFromPathAsync(&path)?.join()?;
         let media_stream_output = file.OpenAsync(FileAccessMode::ReadWrite)?.join()?;
 
         let transcode = media_transcoder
+            .cast::<IMediaTranscoder2>()?
             .PrepareMediaStreamSourceTranscodeAsync(
                 &media_stream_source,
                 &media_stream_output,
@@ -1024,9 +1038,9 @@ impl VideoEncoder {
             first_timestamp: None,
             frame_sender,
             audio_sender,
-            sample_requested,
-            media_stream_source,
-            starting,
+            sample_requested: Some(sample_requested),
+            _media_stream_source: media_stream_source,
+            starting: Some(starting),
             transcode_thread: Some(transcode_thread),
             error_notify,
             is_video_disabled,
@@ -1049,11 +1063,11 @@ impl VideoEncoder {
     ///
     /// # Example
     /// ```no_run
-    /// use windows::Storage::Streams::InMemoryRandomAccessStream;
-    /// use windows::core::Interface;
+    /// use windows_capture::bindings::Windows::Storage::Streams::InMemoryRandomAccessStream;
     /// use windows_capture::encoder::{
     ///     AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
     /// };
+    /// use windows_capture::windows_core::Interface;
     ///
     /// let stream = InMemoryRandomAccessStream::new().unwrap();
     ///
@@ -1108,17 +1122,17 @@ impl VideoEncoder {
         let media_stream_source =
             MediaStreamSource::CreateFromDescriptors(&video_stream_descriptor, &audio_stream_descriptor)?;
         // CHANGED: use 30ms buffer (was 0)
-        media_stream_source.SetBufferTime(Duration::from_millis(30).into())?;
+        media_stream_source.SetBufferTime(TimeSpan::from_millis(30))?;
 
-        let starting = media_stream_source.Starting(&TypedEventHandler::<
-            MediaStreamSource,
-            MediaStreamSourceStartingEventArgs,
-        >::new(move |_, stream_start| {
-            let stream_start =
-                stream_start.as_ref().expect("MediaStreamSource Starting parameter was None. This should not happen.");
-            stream_start.Request()?.SetActualStartPosition(TimeSpan { Duration: 0 })?;
-            Ok(())
-        }))?;
+        let starting = media_stream_source.Starting(move |_, stream_start| {
+            let _ = (|| -> windows_core::Result<()> {
+                let stream_start = stream_start
+                    .as_ref()
+                    .expect("MediaStreamSource Starting parameter was None. This should not happen.");
+                stream_start.Request()?.SetActualStartPosition(TimeSpan::from_ticks(0))?;
+                Ok(())
+            })();
+        })?;
 
         let (frame_sender, frame_receiver_raw) = mpsc::channel::<Option<(VideoEncoderSource, TimeSpan)>>();
         let (audio_sender, audio_receiver_raw) = mpsc::channel::<Option<(AudioEncoderSource, TimeSpan)>>();
@@ -1140,6 +1154,7 @@ impl VideoEncoder {
         media_transcoder.SetHardwareAccelerationEnabled(true)?;
 
         let transcode = media_transcoder
+            .cast::<IMediaTranscoder2>()?
             .PrepareMediaStreamSourceTranscodeAsync(&media_stream_source, &stream, &media_encoding_profile)?
             .join()?;
 
@@ -1161,9 +1176,9 @@ impl VideoEncoder {
             first_timestamp: None,
             frame_sender,
             audio_sender,
-            sample_requested,
-            media_stream_source,
-            starting,
+            sample_requested: Some(sample_requested),
+            _media_stream_source: media_stream_source,
+            starting: Some(starting),
             transcode_thread: Some(transcode_thread),
             error_notify,
             is_video_disabled,
@@ -1197,7 +1212,7 @@ impl VideoEncoder {
         if let Some(rtv) = &cache.render_target_view {
             let clear_color = [0.0f32, 0.0, 0.0, 1.0];
             unsafe {
-                context.ClearRenderTargetView(&rtv.0, &clear_color);
+                context.ClearRenderTargetView(&rtv.0, clear_color.as_ptr());
             }
         }
 
@@ -1235,11 +1250,11 @@ impl VideoEncoder {
         }
 
         let timestamp = match self.first_timestamp {
-            Some(t0) => TimeSpan { Duration: frame.timestamp()?.Duration - t0.Duration },
+            Some(t0) => TimeSpan::from_ticks(frame.timestamp()?.ticks() - t0.ticks()),
             None => {
                 let ts = frame.timestamp()?;
                 self.first_timestamp = Some(ts);
-                TimeSpan { Duration: 0 }
+                TimeSpan::from_ticks(0)
             }
         };
 
@@ -1273,11 +1288,11 @@ impl VideoEncoder {
 
         // Video timestamp based on capture timestamps (as before)
         let video_ts = match self.first_timestamp {
-            Some(t0) => TimeSpan { Duration: frame.timestamp()?.Duration - t0.Duration },
+            Some(t0) => TimeSpan::from_ticks(frame.timestamp()?.ticks() - t0.ticks()),
             None => {
                 let ts = frame.timestamp()?;
                 self.first_timestamp = Some(ts);
-                TimeSpan { Duration: 0 }
+                TimeSpan::from_ticks(0)
             }
         };
 
@@ -1292,7 +1307,7 @@ impl VideoEncoder {
         // Audio timestamp from running sample count
         let frames_in_buf = (audio_buffer.len() as u32) / self.audio_block_align;
         let audio_ts_ticks = ((self.audio_samples_sent as i128) * 10_000_000i128) / (self.audio_sample_rate as i128);
-        let audio_ts = TimeSpan { Duration: audio_ts_ticks as i64 };
+        let audio_ts = TimeSpan::from_ticks(audio_ts_ticks as i64);
 
         self.audio_sender.send(Some((AudioEncoderSource::Buffer(audio_buffer.to_vec()), audio_ts)))?;
 
@@ -1318,10 +1333,10 @@ impl VideoEncoder {
 
         let frame_timestamp = timestamp;
         let timestamp = match self.first_timestamp {
-            Some(t0) => TimeSpan { Duration: frame_timestamp - t0.Duration },
+            Some(t0) => TimeSpan::from_ticks(frame_timestamp - t0.ticks()),
             None => {
-                self.first_timestamp = Some(TimeSpan { Duration: frame_timestamp });
-                TimeSpan { Duration: 0 }
+                self.first_timestamp = Some(TimeSpan::from_ticks(frame_timestamp));
+                TimeSpan::from_ticks(0)
             }
         };
 
@@ -1350,7 +1365,7 @@ impl VideoEncoder {
 
         let frames_in_buf = (buffer.len() as u32) / self.audio_block_align;
         let audio_ts_ticks = ((self.audio_samples_sent as i128) * 10_000_000i128) / (self.audio_sample_rate as i128);
-        let timestamp = TimeSpan { Duration: audio_ts_ticks as i64 };
+        let timestamp = TimeSpan::from_ticks(audio_ts_ticks as i64);
 
         self.audio_sender.send(Some((AudioEncoderSource::Buffer(buffer.to_vec()), timestamp)))?;
 
@@ -1390,8 +1405,8 @@ impl VideoEncoder {
         }
 
         // 4) Unhook events after pipeline has completed.
-        self.media_stream_source.RemoveStarting(self.starting)?;
-        self.media_stream_source.RemoveSampleRequested(self.sample_requested)?;
+        self.starting.take();
+        self.sample_requested.take();
 
         Ok(())
     }
@@ -1417,8 +1432,8 @@ impl Drop for VideoEncoder {
             let _ = transcode_thread.join();
         }
 
-        let _ = self.media_stream_source.RemoveStarting(self.starting);
-        let _ = self.media_stream_source.RemoveSampleRequested(self.sample_requested);
+        self.starting.take();
+        self.sample_requested.take();
     }
 }
 
